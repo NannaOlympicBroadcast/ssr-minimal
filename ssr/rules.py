@@ -32,7 +32,11 @@ def load_rules(settings: Settings) -> str:
                 rules_blocks.append(f"### Project Rules\n{content}")
         except Exception as e:
             logger.warning(f"Failed to read project rules from {settings.project_rules_file}: {e}")
-            
+
+    # 3. Rules supplied by SDK code (AgentSpec.rules / SessionSpec.rules).
+    if settings.rules_text and settings.rules_text.strip():
+        rules_blocks.append(f"### Session Rules\n{settings.rules_text.strip()}")
+
     if not rules_blocks:
         return ""
         

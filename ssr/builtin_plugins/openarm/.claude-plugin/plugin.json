@@ -1,6 +1,0 @@
-{
-  "name": "openarm",
-  "version": "0.1.0",
-  "description": "OpenArm / Isaac Lab robot-arm control. Capability-driven skills (pick / place_at / move_above / raw) discovered at runtime and driven over the SSR event bus with a suspend -> completion-handler -> wake loop. Contributes the arm_* agent tools in-process; the environment side is the ssr-robotics Isaac Lab bridge.",
-  "agent_tools": ["ssr.robotics.tools:ArmTools"]
-}

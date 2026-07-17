@@ -83,11 +83,12 @@ def test_async_terminal_send_input():
         # Wait a tiny bit for the OS to release the processes
         time.sleep(1)
 
-def test_terminal_completion_wakeup():
+def test_terminal_completion_wakeup(monkeypatch):
     from ssr.agent.core import SSRAgent
     from ssr.config import Settings
-    from unittest.mock import MagicMock, patch
-    
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("SSR_SRDB", "0")
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         settings = Settings(
@@ -95,39 +96,33 @@ def test_terminal_completion_wakeup():
             project_dir=tmp_path / "project",
         )
         settings.ensure_dirs()
-        
+
         # Instantiate agent
         agent = SSRAgent(settings)
         agent.session_id = "test-session"
-        
-        # Set active IM context before spawning terminal
-        agent.active_im_context = ("feishu", "mock_chat_id")
-        
+        agent.toolkit.permission_manager.turbo_mode = True
+
         # Mock agent.run
         mock_reply = "Done processing terminal task!"
         agent.run = MagicMock(return_value=mock_reply)
-        
-        # Spy on push_notification_impl
-        with patch("ssr.agent.tools_push.push_notification_impl") as mock_push:
-            # Manually register the context to test tools integration
-            tid = agent.toolkit.spawn_terminal("echo hello")
-            assert tid in agent.terminal_contexts
-            assert agent.terminal_contexts[tid] == ("feishu", "mock_chat_id")
-            
-            # Wait for terminal to finish and trigger callback
-            time.sleep(2)
-            
-            # Since the callback starts a background thread with time.sleep(0.5) before running,
-            # we wait for it to complete.
-            time.sleep(1)
-            
-            # Assert agent.run was called with correct system prompt
-            agent.run.assert_called_once()
-            call_args = agent.run.call_args[0][0]
-            assert f"terminal {tid} completed" in call_args.lower()
-            
-            # Assert push_notification_impl was called to push reply to feishu
-            mock_push.assert_called_once_with(agent.settings, "feishu", "mock_chat_id", mock_reply)
-            
-            agent.close()
-            agent.toolkit.terminal.cleanup()
+
+        events: list = []
+        agent.add_event_observer(lambda e: events.append(e))
+
+        tid = agent.toolkit.spawn_terminal("echo hello")
+
+        # Wait for terminal to finish and trigger callback; the callback starts
+        # a background thread with time.sleep(0.5) before running the wakeup.
+        time.sleep(3)
+
+        # Assert agent.run was called with the terminal-completed system prompt
+        agent.run.assert_called_once()
+        call_args = agent.run.call_args[0][0]
+        assert f"terminal {tid} completed" in call_args.lower()
+
+        # The completion is also surfaced as a live event for stream watchers.
+        assert any(e["type"] == "terminal_completed" and e["terminal_id"] == tid
+                   for e in events)
+
+        agent.close()
+        agent.toolkit.terminal.cleanup()

@@ -9,11 +9,11 @@ lets a debugger inspect and steer every agent running in the process. It speaks
 Capabilities (all gated behind the per-server ``key``):
 
 * **inspect** — list running agents / sub-agents (bus-handler agents), detailed
-  sessions, channels and bus state.
+  sessions and bus state.
 * **edit** — rewrite a recorded session, reconfigure a sub-agent (bus handler),
   inject/emit bus events.
-* **act** — send a message straight to a channel, and **evaluate arbitrary
-  Python** in the live process with the agent in scope.
+* **act** — **evaluate arbitrary Python** in the live process with the agent in
+  scope.
 * **watch** — stream an agent's (or sub-agent's) real-time activity:
   ``srdb.watch`` subscribes a connection and the server pushes ``srdb.event``
   notifications for every ``thinking`` / ``tool_call`` / ``tool_result`` /
@@ -243,13 +243,18 @@ class SrdbServer:
     def m_agent(self, params: dict) -> dict:
         agent = self._resolve_agent(params)
         info = _agent_summary(agent)
+        toolkit = getattr(agent, "toolkit", None)
+        terminal = getattr(toolkit, "terminal", None) if toolkit is not None else None
         info.update(
             {
                 "link": self.link(agent.agent_id),
                 "model_fallbacks": [e.id for e in agent.models_config.get_fallbacks()],
                 "project_dir": str(getattr(agent.settings, "project_dir", "")),
-                "terminals": list(getattr(agent, "terminal_contexts", {}) or {}),
-                "mcp_servers": sorted({t.get("server") for t in (getattr(agent, "mcp_tools", []) or []) if isinstance(t, dict) and t.get("server")}),
+                "terminals": terminal.list_terminals() if terminal is not None else [],
+                "mcp_servers": sorted({
+                    getattr(t, "server", "") for t in (getattr(agent, "mcp_tools", []) or [])
+                    if getattr(t, "server", "")
+                }),
             }
         )
         return info
@@ -326,36 +331,6 @@ class SrdbServer:
         agent = self._resolve_agent(params)
         return {"ok": bool(agent.remove_bus_handler(params.get("id")))}
 
-    # ============================================================== channels
-    def m_channels(self, params: dict) -> dict:
-        from ssr.channels.registry import registry as chan_registry
-
-        out = []
-        for ch in chan_registry.list_channels():
-            out.append(
-                {
-                    "name": ch.name,
-                    "class": type(ch).__name__,
-                    "state": _channel_state(ch),
-                }
-            )
-        return {"channels": out}
-
-    def m_channel_send(self, params: dict) -> dict:
-        from ssr.channels.registry import registry as chan_registry
-
-        name = params.get("channel")
-        target = params.get("target") or ""
-        text = params.get("text") or ""
-        ch = chan_registry.get(name) if name else None
-        if ch is None:
-            raise jsonrpc.JsonRpcError(jsonrpc.INVALID_PARAMS, f"no such channel: {name!r}")
-        try:
-            ch.send_message(target, text)
-        except Exception as e:
-            raise jsonrpc.JsonRpcError(jsonrpc.INTERNAL_ERROR, f"send failed: {e}")
-        return {"ok": True}
-
     # ============================================================== bus
     def m_bus(self, params: dict) -> dict:
         agent = self._resolve_agent(params)
@@ -422,8 +397,6 @@ _METHODS = {
     "srdb.subagents": SrdbServer.m_subagents,
     "srdb.subagent.edit": SrdbServer.m_subagent_edit,
     "srdb.subagent.remove": SrdbServer.m_subagent_remove,
-    "srdb.channels": SrdbServer.m_channels,
-    "srdb.channel.send": SrdbServer.m_channel_send,
     "srdb.bus": SrdbServer.m_bus,
     "srdb.bus.history": SrdbServer.m_bus_history,
     "srdb.bus.emit": SrdbServer.m_bus_emit,
@@ -435,7 +408,6 @@ _METHODS = {
 def _agent_summary(agent) -> dict:
     return {
         "agent_id": agent.agent_id,
-        "active_channel": list(agent.active_im_context) if getattr(agent, "active_im_context", None) else None,
         "session_id": agent.session_id,
         "busy": agent.is_busy() if hasattr(agent, "is_busy") else None,
         "history_turns": len(getattr(agent, "_history", []) or []),
@@ -444,19 +416,6 @@ def _agent_summary(agent) -> dict:
         "model_primary": _safe(lambda: agent.models_config.get_primary().id),
         "bus_bridged": _safe(lambda: agent.bus.bridged),
     }
-
-
-def _channel_state(ch) -> dict:
-    """Best-effort snapshot of a channel's public-ish runtime state."""
-    keys = ("name", "default_cwd", "uin", "bot_token", "_speaker", "_loop", "api")
-    state: dict = {}
-    for k in keys:
-        if hasattr(ch, k):
-            v = getattr(ch, k)
-            if k in ("bot_token",) and v:
-                v = "***"  # don't leak credentials over the wire
-            state[k] = bool(v) if k in ("_speaker", "_loop", "api") else v
-    return state
 
 
 def _safe(fn):

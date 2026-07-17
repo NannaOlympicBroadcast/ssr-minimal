@@ -3,50 +3,32 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ssr-agent"
-version = "0.1.0"
-description = "SSR Agent — a beautiful command-line coding agent built on Google ADK."
+name = "ssr-agent-minimal"
+version = "0.2.0"
+description = "SSR minimal runtime — a code-driven coding agent (Google ADK) with an event bus, context pool and SDK."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "SSR Agent" }]
-keywords = ["agent", "cli", "coding-agent", "google-adk", "gemini", "acp", "tui"]
+keywords = ["agent", "sdk", "coding-agent", "google-adk", "gemini", "event-bus", "mcp"]
 
 dependencies = [
   "google-adk>=0.3.0",
   "google-genai>=0.3.0",
-  "rich>=13.7",
-  "pyfiglet>=1.0",
-  "prompt_toolkit>=3.0",
   "python-dotenv>=1.0",
   "numpy>=1.24",
   "model2vec>=0.3.0",
   "tavily-python>=0.5.0",
   "httpx>=0.27",
-  "pyyaml>=6.0",
-  "lark-oapi>=1.4",
   "websockets>=12.0",
-  "miservice_fork>=2.9",
-  "aiohttp>=3.9",
 ]
 
 [project.optional-dependencies]
-acp = ["websockets>=12.0"]
-# Kept for backward compatibility; lark-oapi now ships in core dependencies.
-feishu = ["lark-oapi>=1.4"]
-# Kept for backward compatibility; miservice_fork/aiohttp now ship in core deps.
-xiaomi = ["miservice_fork>=2.9", "aiohttp>=3.9"]
 dev = ["pytest>=8.0", "ruff>=0.5"]
-
-[project.scripts]
-ssr = "ssr.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["ssr*"]
-
-[tool.setuptools.package-data]
-"ssr" = ["builtin_skills/**/*", "builtin_plugins/**/*", "assets/**/*"]
 
 [tool.ruff]
 line-length = 100
@@ -54,4 +36,3 @@ target-version = "py310"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-norecursedirs = ["ssr/builtin_plugins"]

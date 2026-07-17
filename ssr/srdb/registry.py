@@ -2,8 +2,7 @@
 
 Every ``SSRAgent`` registers itself here on construction so the per-process srdb
 debug server can enumerate and introspect every agent (and sub-agent) running in
-the process — channels, the REPL, the gateway "all" channel (which hosts several
-agents at once), etc. Entries are held weakly so a garbage-collected agent drops
+the process — every session agent the SDK host builds, plus their sub-agents. Entries are held weakly so a garbage-collected agent drops
 out of the registry on its own.
 """
 

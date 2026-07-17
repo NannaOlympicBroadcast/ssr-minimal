@@ -1,5 +1,5 @@
-"""Skill discovery & installation across multiple agent ecosystems."""
+"""Skill discovery for the SSR minimal runtime."""
 
-from .manager import Skill, discover_skills, install_builtin_skills
+from .manager import Skill, discover_skills
 
-__all__ = ["Skill", "discover_skills", "install_builtin_skills"]
+__all__ = ["Skill", "discover_skills"]
