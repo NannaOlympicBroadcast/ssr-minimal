@@ -41,8 +41,7 @@ class RetrievalResult:
 class Retriever:
     """Builds/refreshes indexes and retrieves context items.
 
-    This is the engine behind both the ``/index`` slash command and the agent's
-    ``search_context`` tool.
+    This is the engine behind the agent's ``search_context`` tool.
     """
 
     def __init__(self, settings: Settings, tool_specs: list[dict] | None = None):

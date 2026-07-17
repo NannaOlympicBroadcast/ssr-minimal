@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import threading
-from pathlib import Path
 
 from ..config import Settings
 from ..context_pool.retrieval import Retriever
@@ -44,11 +43,12 @@ Be concise. Show your reasoning through the plan and tool calls, not verbosity.
 class SSRAgent:
     def __init__(self, settings: Settings, on_event=None):
         self.settings = settings
-        self.on_event = on_event  # optional callback(event: dict) for TUI streaming
+        self.on_event = on_event  # optional callback(event: dict) for streaming
         from ..models import ModelsConfig
         self.models_config = ModelsConfig(settings)
-        # Spawn the MCP servers declared in ~/.ssr/mcp.json and enumerate their
-        # tools. Failures are isolated per-server (the agent still runs).
+        # Spawn the MCP servers declared in ~/.ssr/mcp.json plus any supplied by
+        # SDK code, and enumerate their tools. Failures are isolated per-server
+        # (the agent still runs).
         self.mcp_manager = _start_mcp_manager(settings)
         self.mcp_tools = self.mcp_manager.tools
         # Per-tool specs seed the 'tools' context category (so MCP tools are
@@ -73,14 +73,12 @@ class SSRAgent:
         self._client = None  # retained so its HTTP transport isn't GC-closed
         self._history = []  # running conversation Contents (multi-turn memory)
         self._mcp_tools_param = None  # cached genai Tool for the MCP declarations
-        self.terminal_contexts = {}
-        self.active_im_context = None
-        # Interruption + concurrent side-question (/stop, /btw) coordination.
+        # Interruption + concurrent side-question (stop / btw) coordination.
         self._stop_event = threading.Event()
         self._busy = threading.Event()
-        # Live event observers (e.g. srdb watchers). Notified by every _emit,
-        # independent of the TUI `on_event` (which is None for channel agents),
-        # so an agent's real-time activity can be streamed even headless.
+        # Live event observers (e.g. srdb watchers, the SDK host's session
+        # stream). Notified by every _emit, independent of `on_event`, so an
+        # agent's real-time activity can be streamed even headless.
         self._event_observers: list = []
         self._event_observers_lock = threading.Lock()
         # Built-in event bus. Every running agent owns one; it is optionally
@@ -98,15 +96,6 @@ class SSRAgent:
             if srv is not None:
                 self.srdb_link = srv.link(self.agent_id)
                 announce_link(self.srdb_link)
-        except Exception:
-            pass
-
-        # If this agent is paired with a persist-vault account, start the
-        # global-memory ⇆ cloud-preferences sync (idempotent per process).
-        try:
-            from .memory_sync import maybe_start_memory_sync
-
-            maybe_start_memory_sync(self)
         except Exception:
             pass
 
@@ -132,20 +121,15 @@ class SSRAgent:
                 self._bus_bridge = RemoteBusBridge(self.bus, url, api_key=api_key).start()
             except Exception as e:  # never let bus setup break the agent
                 self._emit("warning", text=f"Bus: could not connect to {url}: {e}")
-        self._register_plugin_handlers()
+        self._register_config_handlers()
 
-    def _register_plugin_handlers(self) -> None:
-        """Register bus handlers declared by enabled plugins (manifest ``handlers``).
+    def _register_config_handlers(self) -> None:
+        """Register bus handlers declared in ``settings.bus_handlers``.
 
-        Each declaration is ``{event, kind, ...}`` with the same shape the agent's
-        bus_create_* tools build, so plugins can wire events -> subagent/mcp_tool/
-        shell/python actions purely in config."""
-        try:
-            from .. import plugins
-
-            decls = plugins.plugin_bus_handlers(self.settings)
-        except Exception:
-            return
+        Each declaration is ``{event, kind, ...}`` with the same shape the
+        agent's bus_create_* tools build, so SDK code can wire events ->
+        subagent/mcp_tool/shell/python actions purely in config."""
+        decls = getattr(self.settings, "bus_handlers", None) or []
         for h in decls:
             try:
                 event = h.get("event")
@@ -166,7 +150,7 @@ class SSRAgent:
                     continue
                 self.create_bus_handler(
                     event, once=once,
-                    description=f"plugin:{h.get('_plugin', '?')} {kind}",
+                    description=h.get("description") or f"config {kind}",
                     action=action,
                 )
             except Exception:
@@ -350,11 +334,6 @@ class SSRAgent:
                         context=event_desc,
                     )
                 self._emit("thinking", tag="ssr", text=f"\n[ssr ▸] {reply}\n")
-                active_ctx = getattr(self, "active_im_context", None)
-                if active_ctx:
-                    from .tools_push import push_notification_impl
-
-                    push_notification_impl(self.settings, active_ctx[0], active_ctx[1], reply)
             except Exception:
                 pass
 
@@ -385,7 +364,6 @@ class SSRAgent:
         except Exception:
             pass
 
-
     # --------------------------------------------------------------- sessions
     def ensure_session(self, title_hint: str = "") -> str:
         """Start a recording session if none is active; return its id."""
@@ -396,7 +374,7 @@ class SSRAgent:
         return self.session_id
 
     def new_session(self, title_hint: str = "") -> str:
-        """Force a fresh recording session (used by /clear and chat resets)."""
+        """Force a fresh recording session (used by chat resets)."""
         self.session_id = self.sessions.create(
             title=title_hint, cwd=str(self.settings.project_dir)
         )
@@ -428,38 +406,19 @@ class SSRAgent:
     # ----------------------------------------------------------- instructions
     def system_instruction(self) -> str:
         parts = [SYSTEM_PROMPT]
-        
-        # New mandatory system rules
+
+        # Mandatory system rules
         parts.append(
             "\nRULES:\n"
             "1. Always ground responses using web search, project files, tool calls and their results. NEVER fabricate information.\n"
-            "2. If a failure occurs, do NOT fall back to mock or fake implementations. Report the failure to the user and ask them to fix it.\n"
-            "3. For Feishu/WeChat messaging: Use XML tags to carry media. \n"
-            "   - <ssr_reply_image>file_path</ssr_reply_image> for images\n"
-            "   - <ssr_reply_files>file_path</ssr_reply_files> for files\n"
-            "   System will automatically parse, send, and strip these tags from your final text.\n"
-            "4. 小爱音箱(XiaoAI speaker)只能播报文本语音，不支持发送图片和文件。"
-            "如果用户需要发送文件，请询问用户：是否要将文件通过飞书转发。"
+            "2. If a failure occurs, do NOT fall back to mock or fake implementations. Report the failure to the user and ask them to fix it."
         )
-
-        # Voice mode: when the live channel is the XiaoAI speaker, the reply is
-        # read aloud by TTS — so keep it short and use plain spoken language.
-        active = getattr(self, "active_im_context", None)
-        if active and active[0] == "xiaomi":
-            parts.append(
-                "\n## 语音播报模式（小爱音箱）\n"
-                "你的回复会被音箱用 TTS 朗读出来，因此：\n"
-                "- 简短作答：通常控制在 2-3 句话以内，先说结论，省略铺垫和寒暄。\n"
-                "- 只输出纯文本口语，不要使用任何 Markdown（不要 `*`、`#`、反引号、列表符号、链接语法、表格、代码块）。\n"
-                "- 需要罗列时用「第一…第二…」这类口语化表达，不要用项目符号或编号列表标记。\n"
-                "- 不要朗读 URL、文件路径或长串代码；改成一句话概括，必要时提示用户去关联设备查看。"
-            )
 
         # User defined rules from load_rules
         user_rules = load_rules(self.settings)
         if user_rules:
             parts.append(f"\n## User Rules\n{user_rules}")
-            
+
         configs = self.retriever.pool().by_category("configurations")
         if configs:
             parts.append("\n# Loaded configurations (claude.md / soul.md / profile.md)")
@@ -511,19 +470,19 @@ class SSRAgent:
         return False
 
     def should_stop(self, tag: str = "ssr") -> bool:
-        """Whether the current main turn has been asked to stop (via /stop)."""
+        """Whether the current main turn has been asked to stop."""
         return tag == "ssr" and self._stop_event.is_set()
 
     def is_busy(self) -> bool:
         return self._busy.is_set()
 
     def answer_side_question(self, question: str) -> str:
-        """Answer a question *alongside* a running main turn (the ``/btw`` flow).
+        """Answer a question *alongside* a running main turn (the ``btw`` flow).
 
         The side answer runs on an isolated :class:`ToolKit` and its own contents
         list, so its tool calls never race with the main agent's mutable state
         (terminals, plan, history). It is given the main conversation as read-only
-        context, and is never interrupted by ``/stop``.
+        context, and is never interrupted by a stop request.
         """
         from google.genai import types
 
@@ -623,9 +582,9 @@ class SSRAgent:
         self.memory.log_turn("user", summary)
         self.ensure_session(summary)
         self._record_turn("user", summary)
-        # Surface the start of every turn so live watchers (srdb) see activity
-        # even for a plain Q&A that makes no tool calls.
-        self._emit("turn_start", tag="ssr", prompt=summary, channel=self.active_im_context)
+        # Surface the start of every turn so live watchers (srdb, the SDK's
+        # session stream) see activity even for a plain Q&A with no tool calls.
+        self._emit("turn_start", tag="ssr", prompt=summary)
         run_hooks(self.settings, "UserPromptSubmit", {"prompt": summary, "session_id": self.session_id})
 
         gp: list = []
@@ -643,7 +602,7 @@ class SSRAgent:
             gp.append(types.Part(text=text_blob))
 
         self._history.append(types.Content(role="user", parts=gp))
-        # Mark this as the running main turn so /stop and /btw can coordinate.
+        # Mark this as the running main turn so stop/btw can coordinate.
         nested = self._busy.is_set()
         if not nested:
             self._stop_event.clear()
@@ -673,7 +632,7 @@ class SSRAgent:
         return self._client
 
     def _emit(self, kind: str, tag: str = "ssr", **fields) -> None:
-        """Push a streaming event to the TUI callback and any live observers."""
+        """Push a streaming event to the ``on_event`` callback and any observers."""
         event = {"type": kind, "agent": tag, **fields}
         if self.on_event is not None:
             try:
@@ -689,7 +648,7 @@ class SSRAgent:
                     pass
 
     def add_event_observer(self, callback) -> None:
-        """Register a live-event observer (used by srdb to stream activity)."""
+        """Register a live-event observer (srdb watchers, SDK session streams)."""
         with self._event_observers_lock:
             if callback not in self._event_observers:
                 self._event_observers.append(callback)
@@ -743,11 +702,11 @@ class SSRAgent:
         """Driver loop that delegates to the active provider with auto-fallback and retry."""
         import time
         from ssr.providers import get_provider
-        
+
         primary_entry = self.models_config.get_primary()
         fallback_entries = self.models_config.get_fallbacks()
         candidate_entries = [primary_entry] + fallback_entries
-        
+
         last_error = None
         for entry in candidate_entries:
             try:
@@ -760,10 +719,10 @@ class SSRAgent:
                     text=f"Failed to instantiate provider '{entry.id}' ({entry.provider}): {e}. Trying next model.",
                 )
                 continue
-                
+
             max_retries = 3
             backoff_base = 2.0
-            
+
             for attempt in range(max_retries + 1):
                 try:
                     return provider.complete(
@@ -782,7 +741,7 @@ class SSRAgent:
                             text=f"Model '{entry.id}' ({entry.provider}) failed after {max_retries} retries: {e}. Falling back to next model.",
                         )
                         break
-                    
+
                     sleep_time = (backoff_base ** attempt) * 1.0
                     self._emit(
                         "warning",
@@ -790,7 +749,7 @@ class SSRAgent:
                         text=f"API error with '{entry.id}': {e}. Retrying in {sleep_time}s... (attempt {attempt + 1}/{max_retries})",
                     )
                     time.sleep(sleep_time)
-                    
+
         raise last_error or RuntimeError("All configured model providers failed.")
 
     def on_terminal_finished(self, terminal_id: str, exit_code: int) -> None:
@@ -804,21 +763,13 @@ class SSRAgent:
         if self.session_id is not None:
             import threading
             import time
-            terminal_context = self.terminal_contexts.get(terminal_id)
+
             def run_wakeup():
                 time.sleep(0.5)
                 prompt = f"[System] Background terminal {terminal_id} completed with exit code {exit_code}."
                 try:
-                    # Run turn and print/render output
                     reply = self.run(prompt)
-                    # We can also print the final reply to the TUI if needed, but the TUI will see the events stream.
-                    # Let's print the final reply as well via _emit
                     self._emit("thinking", tag="ssr", text=f"\n[ssr ▸] {reply}\n")
-                    
-                    if terminal_context:
-                        channel_name, target = terminal_context
-                        from ssr.agent.tools_push import push_notification_impl
-                        push_notification_impl(self.settings, channel_name, target, reply)
                 except Exception:
                     pass
             threading.Thread(target=run_wakeup, daemon=True).start()
@@ -850,7 +801,7 @@ class SSRAgent:
 
     # --------------------------------------------------------------- ADK view
     def build_adk_agent(self):
-        """Best-effort construction of a Google ADK ``LlmAgent`` (compliance/ACP)."""
+        """Best-effort construction of a Google ADK ``LlmAgent``."""
         from google.adk.agents import LlmAgent  # type: ignore
 
         return LlmAgent(
@@ -863,12 +814,11 @@ class SSRAgent:
 
 
 def _start_mcp_manager(settings: Settings) -> MCPManager:
-    """Build an :class:`MCPManager` from ``mcp.json`` + plugins and start its
-    servers.
+    """Build an :class:`MCPManager` from ``mcp.json`` + SDK-supplied servers and
+    start them.
 
     ``MCPManager.from_settings`` is the unified loader: it merges ``mcp.json``
-    and plugin-contributed servers (with ``__dirname`` and ``${namespace.key}``
-    credential resolution).
+    and ``settings.mcp_servers`` (code-supplied servers, same config shape).
 
     Never raises: if anything goes wrong an empty (no-op) manager is returned so
     the agent keeps working without MCP.
@@ -882,54 +832,39 @@ def _start_mcp_manager(settings: Settings) -> MCPManager:
 
 
 def _mcp_tool_spec(tool: MCPTool) -> dict:
-    """Context-pool spec for a single MCP tool (seeds the 'tools' category).
-
-    MCP servers whose name starts with ``hosted`` are the persist-vault cloud
-    integrations attached via ``ssr login`` (or, in the sandbox, the local
-    integrations server); their tools are grouped + labelled **Hosted Tools**.
-    """
-    hosted = str(getattr(tool, "server", "") or "").lower().startswith("hosted")
-    desc = tool.description or f"MCP tool {tool.name}"
+    """Context-pool spec for a single MCP tool (seeds the 'tools' category)."""
     return {
         "name": tool.qualified_name,
-        "description": ("[Hosted Tools] " + desc) if hosted else desc,
+        "description": tool.description or f"MCP tool {tool.name}",
         "origin": "mcp",
         "server": tool.server,
-        "group": "Hosted Tools" if hosted else "mcp",
+        "group": "mcp",
     }
 
 
 def _load_mcp_specs(settings: Settings) -> list[dict]:
-    """Read ~/.ssr/mcp.json and plugin MCP configs to return server-level specs for the context pool.
+    """Server-level specs for the context pool from ``mcp.json`` + SDK servers.
 
     Used as a fallback for the context pool when no MCP server tools could be
     enumerated (e.g. servers disabled or failed to start).
     """
     specs: list[dict] = []
-    
-    # 1. Main mcp.json
+
+    merged: dict[str, dict] = {}
+    extra = getattr(settings, "mcp_servers", None) or {}
+    if isinstance(extra, dict):
+        merged.update({k: v for k, v in extra.items() if isinstance(v, dict)})
     mcp_path = settings.mcp_config
     if mcp_path.exists():
         try:
             data = json.loads(mcp_path.read_text("utf-8"))
             servers = data.get("mcpServers", data.get("servers", {}))
             if isinstance(servers, dict):
-                for name, cfg in servers.items():
-                    desc = cfg.get("description", f"MCP server '{name}'")
-                    specs.append({"name": f"mcp:{name}", "description": desc, "origin": "mcp"})
+                merged.update({k: v for k, v in servers.items() if isinstance(v, dict)})
         except Exception:
             pass
-            
-    # 2. Plugin MCP configs
-    try:
-        from ..integrations.mcp_client import find_plugin_mcp_configs
-        plugin_configs = find_plugin_mcp_configs(settings)
-        for _, servers_dict in plugin_configs:
-            for name, cfg in servers_dict.items():
-                desc = cfg.get("description", f"MCP server '{name}'")
-                specs.append({"name": f"mcp:{name}", "description": desc, "origin": "mcp"})
-    except Exception:
-        pass
+    for name, cfg in merged.items():
+        desc = cfg.get("description", f"MCP server '{name}'")
+        specs.append({"name": f"mcp:{name}", "description": desc, "origin": "mcp"})
 
     return specs
-

@@ -1,4 +1,4 @@
-"""Configuration & environment management for SSR Agent.
+"""Configuration & environment management for the SSR minimal runtime.
 
 Resolves the ``~/.ssr`` home, loads ``~/.ssr/.env`` and per-project config, and
 exposes a single :class:`Settings` object used throughout the system.
@@ -7,11 +7,16 @@ Required env (configured in ``~/.ssr/.env``):
     GEMINI_API_KEY   API key for the Gemini model.
     TAVILY_API_KEY   API key for Tavily web search.
     DEFAULT_MODEL    Model id, defaults to ``gemini-3.1-flash-lite``.
+
+In the minimal runtime the :class:`Settings` object is also the carrier for
+SDK-provided configuration: extra Python tools, MCP servers, skills, context
+items, hooks, rules and bus handler declarations are attached to the settings
+of the agent being built (see :mod:`ssr.sdk.spec`) and consumed by the same
+loaders that read the on-disk config files.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,19 +77,41 @@ class Settings:
     tavily_api_key: str | None = None
     default_model: str = DEFAULT_MODEL_FALLBACK
     bus_url: str | None = None  # remote bus server, e.g. ws://host:8765 (SSR_BUS_URL)
-    # Embedded bus server: every main process starts a non-blocking remote bus
+    # Embedded bus server: a main process may start a non-blocking remote bus
     # server (so external scripts / other agents can connect) unless disabled.
     bus_serve: bool = True
     bus_host: str = "127.0.0.1"
     bus_port: int = 8765
     bus_api_key: str | None = None  # shared secret required to talk to the bus
-    # Cloud pairing (persist-vault, set by ``ssr login`` via ~/.ssr/cloud.json):
-    # the per-user cloud bus + "Hosted Tools" SSE-MCP + the account token used to
-    # push global memory and pull user preferences.
-    cloud_account_token: str | None = None
-    cloud_api_base: str | None = None
-    hosted_mcp_url: str | None = None
-    extra: dict[str, str] = field(default_factory=dict)
+
+    # ---- SDK-provided configuration (see ssr.sdk.spec) --------------------
+    # Rules text supplied by code, appended after the on-disk rules files.
+    rules_text: str | None = None
+    # Additional skill directories to scan besides the standard SKILL_DIRS.
+    extra_skill_dirs: list[Path] = field(default_factory=list)
+    # Inline skills supplied as text: [{"name": ..., "description"?: ..., "content": ...}].
+    extra_skills: list[dict] = field(default_factory=list)
+    # Extra context-pool items: [{"category": ..., "title": ..., "text": ...}].
+    extra_context: list[dict] = field(default_factory=list)
+    # Extra hooks merged with hooks.json: {event: [{"command": ..., "timeout"?: ...}]}.
+    extra_hooks: dict = field(default_factory=dict)
+    # MCP servers supplied by code, merged with ~/.ssr/mcp.json (mcp.json wins
+    # on a name clash, mirroring how user config was always authoritative).
+    mcp_servers: dict = field(default_factory=dict)
+    # In-process Python agent tools: "module:attr" import specs. Each attr is a
+    # plain typed function, or a class constructed with the ToolKit exposing
+    # ``callables()`` (the former plugin ``agent_tools`` contract).
+    agent_tools: list[str] = field(default_factory=list)
+    # Bus handler declarations registered at agent startup. Same shape the
+    # bus_create_* tools build: {event, kind: subagent|mcp_tool|shell|python, ...}.
+    bus_handlers: list[dict] = field(default_factory=list)
+    # Built-in tools (or whole tool groups) to withhold from the model, e.g.
+    # {"web", "filesystem"} or individual names like {"run_command"}.
+    disabled_tools: set = field(default_factory=set)
+    # Whether run_command approvals are granted automatically (the headless
+    # default, like SSR_AUTO_APPROVE). False routes approvals to the handler
+    # installed by the host (over the session event stream).
+    auto_approve: bool = True
 
     # --- derived paths -----------------------------------------------------
     @property
@@ -120,14 +147,6 @@ class Settings:
         return self.project_state_dir / "past_chats.jsonl"
 
     @property
-    def feishu_config(self) -> Path:
-        return self.home / "feishu.json"
-
-    @property
-    def cloud_config(self) -> Path:
-        return self.home / "cloud.json"
-
-    @property
     def refs_file(self) -> Path:
         return self.home / "REFS.md"
 
@@ -155,19 +174,13 @@ class Settings:
     def project_hooks_config(self) -> Path:
         return self.project_state_dir / "hooks.json"
 
-    @property
-    def plugins_dir(self) -> Path:
-        return self.home / "plugins"
-
-    @property
-    def project_plugins_dir(self) -> Path:
-        return self.project_state_dir / "plugins"
-
     def skill_dirs(self) -> list[Path]:
         # External ecosystems use fixed ~ paths; the SSR entry follows this
-        # instance's home (so SSR_HOME / tests resolve correctly).
+        # instance's home (so SSR_HOME / tests resolve correctly). Directories
+        # supplied by SDK code come last so on-disk skills win a name clash.
         dirs = [Path(p).expanduser() for p in SKILL_DIRS if not p.endswith(".ssr/skills")]
         dirs.append(self.skills_dir)
+        dirs.extend(Path(p).expanduser() for p in self.extra_skill_dirs)
         return dirs
 
     def ensure_dirs(self) -> None:
@@ -202,23 +215,6 @@ def load_settings(project_dir: str | os.PathLike | None = None) -> Settings:
     if settings.gemini_api_key:
         os.environ.setdefault("GOOGLE_API_KEY", settings.gemini_api_key)
         os.environ.setdefault("GEMINI_API_KEY", settings.gemini_api_key)
-
-    # Cloud pairing: if this agent was paired with a persist-vault account
-    # (``ssr login`` wrote ~/.ssr/cloud.json), join the per-user cloud bus and
-    # remember the hosted-tools URL + account token. Explicit env always wins.
-    cloud_path = home / "cloud.json"
-    if cloud_path.exists():
-        try:
-            cloud = json.loads(cloud_path.read_text(encoding="utf-8"))
-        except Exception:
-            cloud = {}
-        settings.cloud_account_token = cloud.get("account_token")
-        settings.cloud_api_base = cloud.get("api_base")
-        settings.hosted_mcp_url = cloud.get("hosted_mcp_url")
-        if not settings.bus_url and cloud.get("bus_url"):
-            settings.bus_url = cloud.get("bus_url")
-        if not settings.bus_api_key and cloud.get("bus_key"):
-            settings.bus_api_key = cloud.get("bus_key")
     return settings
 
 

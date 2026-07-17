@@ -117,3 +117,24 @@ def test_run_hooks_timeout_and_error():
         assert "error" in results[0]
         # Second one should have exit code 42
         assert results[1]["exit_code"] == 42
+
+
+def test_extra_hooks_merge_with_files():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        settings = Settings(
+            home=tmp_path / "home",
+            project_dir=tmp_path / "project",
+        )
+        settings.ensure_dirs()
+        (settings.home / "hooks.json").write_text(
+            json.dumps({"hooks": {"Stop": [{"command": "echo from_file"}]}}),
+            encoding="utf-8",
+        )
+        settings.extra_hooks = {
+            "Stop": [{"command": "echo from_sdk"}],
+            "UserPromptSubmit": {"command": "echo single_dict_ok"},
+        }
+        merged = load_hooks(settings)
+        assert [h["command"] for h in merged["Stop"]] == ["echo from_file", "echo from_sdk"]
+        assert merged["UserPromptSubmit"][0]["command"] == "echo single_dict_ok"

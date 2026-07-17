@@ -340,14 +340,3 @@ def test_toolkit_bus_no_agent(tmp_path):
     tk = ToolKit(settings, retriever=None, memory=None)  # no agent_instance
     assert tk.bus_publish("x").startswith("ERROR")
     assert tk.bus_create_handler("x", "p").startswith("ERROR")
-
-
-def test_cli_bus_parser():
-    from ssr.cli import build_parser
-
-    parser = build_parser()
-    args = parser.parse_args(["bus", "send", "task.done", '{"id": 1}', "--url", "ws://x:1"])
-    assert args.command == "bus" and args.bus_action == "send"
-    assert args.topic == "task.done" and args.url == "ws://x:1"
-    args = parser.parse_args(["bus", "serve", "--port", "9000"])
-    assert args.bus_action == "serve" and args.port == 9000

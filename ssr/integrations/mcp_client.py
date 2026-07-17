@@ -137,7 +137,7 @@ class MCPServer:
             raise MCPError(f"failed to spawn MCP server '{self.name}': {e}") from e
 
         # Tie the child's lifetime to ours on Windows so it can't outlive us as
-        # an orphan if we are hard-killed (e.g. pm2 restarting the gateway).
+        # an orphan if we are hard-killed.
         self._job = _assign_kill_on_close_job(self._proc.pid)
 
         self._reader = threading.Thread(target=self._read_loop, name=f"mcp-{self.name}", daemon=True)
@@ -150,7 +150,7 @@ class MCPServer:
         # Handshake + tool enumeration. If any step fails or times out (e.g. a
         # server that blocks on interactive auth), kill the spawned subprocess
         # before propagating — otherwise it leaks as an orphan that accumulates
-        # on every agent start / gateway restart.
+        # on every agent start.
         try:
             self._request(
                 "initialize",
@@ -549,8 +549,8 @@ class MCPManager:
     ) -> "MCPManager":
         """Build a manager from an already-merged ``{name: cfg}`` mapping.
 
-        This is the shared path for both ``mcp.json`` and bundled/user *plugins*
-        (which contribute additional ``mcpServers``).
+        This is the shared path for both ``mcp.json`` and SDK-supplied server
+        configs (which contribute additional ``mcpServers``).
         """
         servers: list[MCPServer | MCPSSEServer] = []
         for name, cfg in (server_configs or {}).items():
@@ -583,94 +583,19 @@ class MCPManager:
 
     @classmethod
     def from_settings(cls, settings: Any, timeout: float = _DEFAULT_TIMEOUT) -> "MCPManager":
-        servers: list[MCPServer | MCPSSEServer] = []
+        """Build a manager from ``~/.ssr/mcp.json`` merged with the MCP servers
+        supplied by SDK code (``settings.mcp_servers``, same config shape).
 
-        # Lazily resolve ``${namespace.key}`` credential placeholders from the
-        # shared ``~/.ssr/<namespace>.json`` files (used by e.g. the miot plugin).
-        try:
-            from ..plugins import _resolve_placeholders, load_credentials
-
-            _creds_cache: dict[str, dict] = {}
-
-            def _creds_for(ns: str) -> dict:
-                if ns not in _creds_cache:
-                    _creds_cache[ns] = load_credentials(settings, ns)
-                return _creds_cache[ns]
-
-            def _resolve_creds(cfg: dict) -> dict:
-                return _resolve_placeholders(cfg, _creds_for)
-        except Exception:  # pragma: no cover - plugins module always present
-            def _resolve_creds(cfg: dict) -> dict:
-                return cfg
-
-        # 1. Load from main mcp.json
+        Entries from ``mcp.json`` win on a name clash (user config is
+        authoritative, as it always was for plugin-contributed servers).
+        """
+        merged: dict[str, dict] = {}
+        extra = getattr(settings, "mcp_servers", None) or {}
+        if isinstance(extra, dict):
+            merged.update({k: v for k, v in extra.items() if isinstance(v, dict)})
         if hasattr(settings, "mcp_config"):
-            for name, cfg in _read_server_configs(settings.mcp_config).items():
-                if cfg.get("disabled"):
-                    continue
-                if "url" in cfg:
-                    servers.append(
-                        MCPSSEServer(
-                            name=name,
-                            url=cfg["url"],
-                            headers=cfg.get("headers"),
-                            query_params=cfg.get("query_params"),
-                            timeout=timeout,
-                        )
-                    )
-                elif "command" in cfg:
-                    servers.append(
-                        MCPServer(
-                            name=name,
-                            command=cfg["command"],
-                            args=cfg.get("args"),
-                            env=cfg.get("env"),
-                            cwd=cfg.get("cwd"),
-                            timeout=timeout,
-                        )
-                    )
-                else:
-                    _LOGGER.warning("mcp server '%s' has neither 'command' nor 'url'; skipping", name)
-                
-        # 2. Load from plugins
-        plugin_configs = find_plugin_mcp_configs(settings)
-        for plugin_dir, servers_dict in plugin_configs:
-            dirname = str(plugin_dir.resolve()).replace("\\", "/")
-            for name, cfg in servers_dict.items():
-                cfg = _resolve_creds(cfg)
-                if cfg.get("disabled"):
-                    continue
-                if "url" in cfg:
-                    servers.append(
-                        MCPSSEServer(
-                            name=name,
-                            url=cfg["url"],
-                            headers=cfg.get("headers"),
-                            query_params=cfg.get("query_params"),
-                            timeout=timeout,
-                        )
-                    )
-                elif "command" in cfg:
-                    # Resolve __dirname in command, args, env, cwd
-                    resolved_command = resolve_dirnames(cfg["command"], dirname)
-                    resolved_args = resolve_dirnames(cfg.get("args"), dirname)
-                    resolved_env = resolve_dirnames(cfg.get("env"), dirname)
-                    resolved_cwd = resolve_dirnames(cfg.get("cwd"), dirname) or dirname
-                    
-                    servers.append(
-                        MCPServer(
-                            name=name,
-                            command=resolved_command,
-                            args=resolved_args,
-                            env=resolved_env,
-                            cwd=resolved_cwd,
-                            timeout=timeout,
-                        )
-                    )
-                else:
-                    _LOGGER.warning("plugin mcp server '%s' has neither 'command' nor 'url'; skipping", name)
-
-        return cls(servers)
+            merged.update(_read_server_configs(settings.mcp_config))
+        return cls.from_server_configs(merged, timeout=timeout)
 
     def start_all(self) -> list[MCPTool]:
         """Start every configured server (skipping ones that fail) and collect tools."""
@@ -828,75 +753,6 @@ def _read_server_configs(config_path: Path) -> dict[str, dict]:
         return {}
     servers = data.get("mcpServers", data.get("servers", {}))
     return servers if isinstance(servers, dict) else {}
-
-
-def find_plugin_mcp_configs(settings: Any) -> list[tuple[Path, dict]]:
-    """Return a list of (plugin_dir, servers_dict) for all discovered plugins that have MCP configs."""
-    configs = []
-    plugins_dirs = []
-    if hasattr(settings, "plugins_dir"):
-        plugins_dirs.append(settings.plugins_dir)
-    if hasattr(settings, "project_plugins_dir"):
-        plugins_dirs.append(settings.project_plugins_dir)
-        
-    for base in plugins_dirs:
-        if not base.exists():
-            continue
-        try:
-            entries = sorted(base.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_dir():
-                continue
-            
-            # Check for plugin manifest
-            manifest_path = None
-            for cand in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
-                path = entry / cand
-                if path.exists():
-                    manifest_path = path
-                    break
-            
-            if manifest_path is None:
-                continue
-                
-            servers_dict = {}
-            # 1. Try reading inline mcpServers from plugin.json
-            try:
-                data = json.loads(manifest_path.read_text("utf-8"))
-                servers_dict = data.get("mcpServers", data.get("servers", {}))
-            except Exception:
-                pass
-                
-            # 2. If inline not found or empty, try reading separate .mcp.json or mcp.json
-            if not isinstance(servers_dict, dict) or not servers_dict:
-                for cand in (".mcp.json", "mcp.json"):
-                    mcp_path = entry / cand
-                    if mcp_path.exists():
-                        try:
-                            data = json.loads(mcp_path.read_text("utf-8"))
-                            servers_dict = data.get("mcpServers", data.get("servers", {}))
-                        except Exception:
-                            pass
-                        break
-                        
-            if isinstance(servers_dict, dict) and servers_dict:
-                configs.append((entry, servers_dict))
-                
-    return configs
-
-
-def resolve_dirnames(val: Any, dirname: str) -> Any:
-    if isinstance(val, str):
-        val = val.replace("${__dirname}", dirname).replace("__dirname", dirname)
-        val = val.replace("${CLAUDE_PLUGIN_ROOT}", dirname)
-        return val
-    elif isinstance(val, list):
-        return [resolve_dirnames(item, dirname) for item in val]
-    elif isinstance(val, dict):
-        return {k: resolve_dirnames(v, dirname) for k, v in val.items()}
-    return val
 
 
 def _flatten_content(result: Any) -> str:

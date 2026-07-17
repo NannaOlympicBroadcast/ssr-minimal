@@ -1,4 +1,4 @@
-"""Loaders that populate the four context-pool categories from disk."""
+"""Loaders that populate the context-pool categories from disk (and from the SDK)."""
 
 from __future__ import annotations
 
@@ -126,97 +126,14 @@ def load_refs(settings: Settings) -> list[ContextItem]:
     return items
 
 
-def _miloco_record_text(kind: str, rec: dict) -> tuple[str, str]:
-    """Return ``(title, text)`` for one Miloco record, robust to schema drift."""
-    name = (
-        rec.get("name") or rec.get("device_name") or rec.get("title")
-        or rec.get("person_name") or rec.get("type") or rec.get("event_type")
-        or rec.get("id") or kind
-    )
-    ident = rec.get("did") or rec.get("id") or rec.get("device_id") or rec.get("rule_id") or ""
-    title = f"miloco {kind}: {name}" + (f" ({ident})" if ident else "")
-    text = f"{name}\n" + json.dumps(rec, ensure_ascii=False)[: _MAX_BYTES // 4]
-    return title, text
-
-
-def load_miloco_context(settings: Settings) -> list[ContextItem]:
-    """Surface the cached Miloco home snapshot as persistent context.
-
-    Devices, family members (persons), recent events/activities and automation
-    rules captured by ``ssr miloco sync`` (``~/.ssr/miloco/snapshot.json``) become
-    retrievable REFS items, so the agent can reason about the user's actual home
-    without a live call. No network here — purely the on-disk snapshot, so the
-    pool builds the same offline.
-    """
-    from ..integrations import miloco as ml
-
-    items: list[ContextItem] = []
-    snap = ml.load_snapshot(settings)
-    if not snap:
-        return items
-    source = str(ml.snapshot_path(settings))
-    synced = snap.get("synced_at")
-
-    # An overview item so a broad query ("what's in my home?") retrieves a summary.
-    counts = {
-        k: len(snap.get(k) or [])
-        for k in ("homes", "devices", "cameras", "members", "automations", "tasks", "activities")
-    }
-    items.append(
-        ContextItem(
-            category=ContextCategory.REFS,
-            title="miloco: 米家智能家居快照 (Mi Home snapshot)",
-            text=(
-                "Xiaomi Miloco 家居上下文快照。"
-                f"统计：{json.dumps(counts, ensure_ascii=False)}。"
-                f"数据源：Miloco 本地服务 {snap.get('base_url', '')}，同步时间戳 {synced}。\n"
-                "包含设备(devices)、摄像头(cameras)、家庭成员(members)、事件(activities)、"
-                "自动化规则(automations)、家庭任务(tasks)、家庭档案(home_profile)。"
-            ),
-            source=source,
-            metadata={"kind": "miloco", "part": "overview", "counts": counts},
-        )
-    )
-
-    # The rendered home memory (preferences/habits/routines) — its own item so a
-    # query about the family's habits/preferences retrieves it directly.
-    profile = snap.get("home_profile")
-    if profile:
-        profile_text = profile if isinstance(profile, str) else json.dumps(profile, ensure_ascii=False)
-        items.append(
-            ContextItem(
-                category=ContextCategory.REFS,
-                title="miloco: 家庭档案 (home profile — 偏好/习惯/作息)",
-                text="家庭成员的偏好、习惯、作息、家庭规则等长期记忆：\n" + profile_text[:_MAX_BYTES // 2],
-                source=source,
-                metadata={"kind": "miloco", "part": "home_profile"},
-            )
-        )
-
-    # Per-record items, bounded so a large home doesn't flood the index.
-    limits = {
-        "homes": 20, "devices": 100, "cameras": 30, "members": 50,
-        "automations": 100, "tasks": 100, "activities": 50,
-    }
-    for kind, cap in limits.items():
-        for rec in (snap.get(kind) or [])[:cap]:
-            if not isinstance(rec, dict):
-                continue
-            title, text = _miloco_record_text(kind.rstrip("s"), rec)
-            items.append(
-                ContextItem(
-                    category=ContextCategory.REFS,
-                    title=title,
-                    text=text,
-                    source=source,
-                    metadata={"kind": "miloco", "part": kind},
-                )
-            )
-    return items
-
-
 def load_skills(settings: Settings) -> list[ContextItem]:
-    """Discover skills across all configured skill directories."""
+    """Discover skills across all configured skill directories.
+
+    Skill directories supplied by SDK code arrive via
+    ``settings.extra_skill_dirs`` (already merged into ``skill_dirs()``); skills
+    supplied as inline text arrive via ``settings.extra_skills`` and become
+    items of the same category, so both kinds are retrievable identically.
+    """
     items: list[ContextItem] = []
     for skill in discover_skills(settings.skill_dirs()):
         items.append(
@@ -226,6 +143,54 @@ def load_skills(settings: Settings) -> list[ContextItem]:
                 text=skill.content,
                 source=str(skill.path),
                 metadata={"description": skill.description, "dir": str(skill.path.parent)},
+            )
+        )
+    for spec in getattr(settings, "extra_skills", None) or []:
+        if not isinstance(spec, dict):
+            continue
+        name = str(spec.get("name") or "").strip()
+        content = str(spec.get("content") or "").strip()
+        if not name or not content:
+            continue
+        items.append(
+            ContextItem(
+                category=ContextCategory.SKILLS,
+                title=name,
+                text=content[:_MAX_BYTES],
+                source="sdk",
+                metadata={"description": str(spec.get("description") or content[:200]),
+                          "kind": "inline"},
+            )
+        )
+    return items
+
+
+def load_extra_context(settings: Settings) -> list[ContextItem]:
+    """Context items supplied directly by SDK code (``settings.extra_context``).
+
+    Each record is ``{"category": ..., "title": ..., "text": ...}``; unknown
+    categories are skipped rather than raising so one bad record can't break
+    pool construction.
+    """
+    items: list[ContextItem] = []
+    for rec in getattr(settings, "extra_context", None) or []:
+        if not isinstance(rec, dict):
+            continue
+        try:
+            category = ContextCategory.coerce(rec.get("category") or "refs")
+        except ValueError:
+            continue
+        title = str(rec.get("title") or "").strip()
+        text = str(rec.get("text") or "").strip()
+        if not title or not text:
+            continue
+        items.append(
+            ContextItem(
+                category=category,
+                title=title,
+                text=text[:_MAX_BYTES],
+                source="sdk",
+                metadata={"kind": "sdk"},
             )
         )
     return items
@@ -293,47 +258,13 @@ def load_tools_context(tool_specs: list[dict]) -> list[ContextItem]:
     return items
 
 
-def load_plugins(settings: Settings) -> list[ContextItem]:
-    """Load Claude-Code-style plugin manifests as skill context."""
-    items: list[ContextItem] = []
-    for base in (settings.plugins_dir, settings.project_plugins_dir):
-        if not base.exists():
-            continue
-        for manifest in base.glob("*/.claude-plugin/plugin.json"):
-            text = _read_text(manifest)
-            if text.strip():
-                items.append(
-                    ContextItem(
-                        category=ContextCategory.SKILLS,
-                        title=f"plugin {manifest.parent.parent.name}",
-                        text=text,
-                        source=str(manifest),
-                        metadata={"kind": "plugin"},
-                    )
-                )
-        for manifest in base.glob("*/.codex-plugin/plugin.json"):
-            text = _read_text(manifest)
-            if text.strip():
-                items.append(
-                    ContextItem(
-                        category=ContextCategory.SKILLS,
-                        title=f"plugin {manifest.parent.parent.name}",
-                        text=text,
-                        source=str(manifest),
-                        metadata={"kind": "plugin"},
-                    )
-                )
-    return items
-
-
 def build_pool(settings: Settings, tool_specs: list[dict] | None = None) -> ContextPool:
-    """Construct the full context pool from all four categories."""
+    """Construct the full context pool from all categories."""
     pool = ContextPool()
     pool.extend(load_tools_context(tool_specs or []))
     pool.extend(load_configurations(settings))
     pool.extend(load_skills(settings))
-    pool.extend(load_plugins(settings))
     pool.extend(load_memory(settings))
     pool.extend(load_refs(settings))
-    pool.extend(load_miloco_context(settings))
+    pool.extend(load_extra_context(settings))
     return pool

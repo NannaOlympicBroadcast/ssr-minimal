@@ -89,9 +89,6 @@ class SrdbClient:
     def eval(self, code: str) -> dict:
         return self.call("srdb.eval", self._p({"code": code}))
 
-    def channel_send(self, channel: str, target: str, text: str) -> dict:
-        return self.call("srdb.channel.send", {"channel": channel, "target": target, "text": text})
-
     def stream(self, agent_id: str | None = None):
         """Yield live ``{agent_id, event}`` dicts for an agent (or ``"all"``).
 

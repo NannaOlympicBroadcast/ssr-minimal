@@ -1,1 +1,1 @@
-"""External integrations: pm2 background tasks, Feishu/Lark bot, ACP server."""
+"""External integrations kept in the minimal runtime: the MCP client."""

@@ -1,4 +1,9 @@
-"""SSR Agent — a beautiful command-line coding agent built on Google ADK."""
+"""SSR minimal runtime — a code-driven coding agent built on Google ADK.
 
-__version__ = "0.1.0"
+The agent is created and run exclusively through the SDK::
+
+    from ssr.sdk import AgentRuntime, AgentSpec, SessionSpec
+"""
+
+__version__ = "0.2.0"
 __all__ = ["__version__"]

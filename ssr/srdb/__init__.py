@@ -2,8 +2,8 @@
 
 A per-process TCP server (newline-delimited JSON-RPC 2.0) that exposes every
 live agent in the process for inspection and control: agents, sub-agents,
-sessions, channels, bus state — plus session/sub-agent/bus editing, direct
-channel sends, and arbitrary in-process Python ``eval``. Each agent advertises a
+sessions and bus state — plus session/sub-agent/bus editing, bus event
+injection, and arbitrary in-process Python ``eval``. Each agent advertises a
 ``tcp://host:port?key=…&agent=<id>`` debug link.
 """
 

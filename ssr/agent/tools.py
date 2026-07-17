@@ -4,6 +4,14 @@ planning and sub-agent spawning.
 Each tool is a plain Python function with a typed signature and docstring so it
 can be auto-wrapped by Google ADK's ``FunctionTool``. A :class:`ToolKit` binds
 the tools to runtime context (settings, retriever, memory).
+
+Built-in tools are organised in named groups (:data:`TOOL_GROUPS`) so SDK code
+can withhold whole capabilities from the model — e.g. disable ``filesystem`` or
+``web`` — via ``settings.disabled_tools`` (group names or individual tool
+names). Extra in-process Python tools arrive as ``"module:attr"`` import specs
+in ``settings.agent_tools``: each attr is either a plain typed function or a
+class constructed with the ToolKit exposing ``callables()`` (the contract the
+plugin ``agent_tools`` mechanism used).
 """
 
 from __future__ import annotations
@@ -16,12 +24,26 @@ from pathlib import Path
 from ..config import Settings
 from ..context_pool.retrieval import Retriever
 from ..permissions import PermissionManager, PermissionResult
-from ..approval import AutoApprovalHandler, TUIApprovalHandler, ApprovalDecision
+from ..approval import AutoApprovalHandler, ApprovalDecision
 from .memory import MemoryStore
 
 _MAX_OUTPUT = 12_000
 _MAX_READ = 60_000
-_MAX_FILE_SEND = 16 * 1024 * 1024  # cap a single file transfer at ~16 MB (ws max_size)
+
+# Built-in tool groups, disable-able by name via ``settings.disabled_tools``.
+TOOL_GROUPS: dict[str, tuple[str, ...]] = {
+    "filesystem": ("read_file", "write_file", "list_dir"),
+    "shell": ("run_command", "spawn_terminal", "check_terminal",
+              "send_to_terminal", "kill_terminal"),
+    "plan": ("update_plan", "get_plan"),
+    "memory": ("remember", "recall_memory"),
+    "context": ("search_context", "reindex_context"),
+    "web": ("web_search",),
+    "subagent": ("spawn_sub_agent",),
+    "bus": ("bus_publish", "bus_create_handler", "bus_create_mcp_handler",
+            "bus_create_shell_handler", "bus_create_python_handler",
+            "bus_remove_handler", "bus_listeners", "bus_history"),
+}
 
 
 def _auto_approve_enabled() -> bool:
@@ -83,25 +105,19 @@ class ToolKit:
         from .async_terminal import AsyncTerminal
         self.terminal = AsyncTerminal()
         self.permission_manager = PermissionManager(settings)
-        # SSR_AUTO_APPROVE lets a headless entry point (e.g. the whole `ssr arm`
-        # command group — see cmd_arm) run every command without an approval
-        # prompt, the same way the xiaomi speaker channel does. Default off, so the
-        # interactive TUI still asks.
-        if _auto_approve_enabled():
-            self.approval_handler = AutoApprovalHandler()
-        else:
-            self.approval_handler = TUIApprovalHandler()
+        # Context handed to the approval handler (e.g. the SDK host sets the
+        # session id here so approval requests are routed to the right stream).
+        self.approval_context: dict = {}
+        # Headless default: approve automatically (like SSR_AUTO_APPROVE and the
+        # channel entry points that had no approval UX). The SDK host swaps in a
+        # RemoteApprovalHandler when the agent was configured with
+        # ``auto_approve=False`` so a client can decide over the event stream.
+        self.approval_handler = AutoApprovalHandler()
         self.approval_handler.toolkit = self
-
 
     # -------------------------------------------------------------- approvals
     def _approval_context(self) -> dict:
-        """Context passed to the approval handler (IM/RC routing target)."""
-        agent = getattr(self, "agent_instance", None)
-        ctx = getattr(agent, "active_im_context", None) if agent is not None else None
-        if ctx:
-            return {"channel": ctx[0], "target": ctx[1]}
-        return {}
+        return dict(self.approval_context)
 
     def _denied_message(self) -> str:
         """Build the tool result for a denied command, including any user reason.
@@ -177,7 +193,7 @@ class ToolKit:
             timeout: Maximum seconds to wait before aborting.
             cwd: Optional working directory. Defaults to the project directory,
                 but may be any absolute or relative path so commands are not
-                restricted to the default directory (useful in channel mode).
+                restricted to the default directory.
         """
         res = self.permission_manager.check_permission(command)
         if res == PermissionResult.NEEDS_APPROVAL:
@@ -224,13 +240,9 @@ class ToolKit:
             if agent is not None and hasattr(agent, "on_terminal_finished"):
                 agent.on_terminal_finished(tid, code)
 
-        tid = self.terminal.spawn(command, self.settings.project_dir, timeout, on_finished=on_finished)
-        agent = getattr(self, "agent_instance", None)
-        if agent is not None:
-            active_ctx = getattr(agent, "active_im_context", None)
-            if active_ctx:
-                agent.terminal_contexts[tid] = active_ctx
-        return tid
+        return self.terminal.spawn(
+            command, self.settings.project_dir, timeout, on_finished=on_finished
+        )
 
     def check_terminal(self, terminal_id: str) -> str:
         """Read newly buffered output from a running background terminal.
@@ -248,6 +260,7 @@ class ToolKit:
             text: The text/input to send.
         """
         return self.terminal.send_input(terminal_id, text)
+
     def kill_terminal(self, terminal_id: str) -> str:
         """Kill a running background terminal process.
 
@@ -255,64 +268,6 @@ class ToolKit:
             terminal_id: The ID of the terminal.
         """
         return self.terminal.kill(terminal_id)
-
-    def send_file_to_user(self, path: str, caption: str = "") -> str:
-        """Send a local file to the user so they can download/receive it.
-
-        In an IM/channel session (feishu/wechat) the file is delivered through
-        that channel. Use this to deliver generated artifacts (reports, images,
-        archives, build outputs) to the user.
-
-        Args:
-            path: Path to the local file, absolute or relative to the project dir.
-            caption: Optional short note shown alongside the file.
-        """
-        import mimetypes
-
-        p = self._resolve(path)
-        if not p.is_file():
-            return f"ERROR: no such file: {p}"
-        data = p.read_bytes()
-        if len(data) > _MAX_FILE_SEND:
-            return f"ERROR: file too large to send ({len(data)} bytes; limit {_MAX_FILE_SEND})."
-        agent = getattr(self, "agent_instance", None)
-        ctx = getattr(agent, "active_im_context", None) if agent is not None else None
-        mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-
-        # Channels with native file support (feishu/wechat).
-        if ctx and ctx[0] in ("feishu", "wechat"):
-            try:
-                import ssr.channels  # ensure channels are registered
-                from ssr.channels.registry import registry
-
-                channel = registry.get(ctx[0])
-                if channel is not None:
-                    channel.send_file(ctx[1], str(p), mime)
-                    return f"Sent file '{p.name}' to {ctx[0]}."
-            except Exception as e:
-                return f"ERROR: could not send file via {ctx[0]}: {e}"
-
-        return (
-            f"File is ready at {p} ({len(data)} bytes). "
-            "Direct file delivery is only available in IM / channel sessions."
-        )
-
-    def push_notification(self, channel: str, target: str, message: str) -> str:
-        """Send a message or notification to a specific channel and recipient.
-
-        Args:
-            channel: Channel name — 'feishu', 'wechat', or 'xiaomi' (the XiaoAI
-                speaker, which speaks the message via TTS; voice-only, no media).
-            target: The target user or chat identifier (ignored for 'xiaomi').
-            message: The message body to send.
-        """
-        from .tools_push import push_notification_impl
-        return push_notification_impl(self.settings, channel, target, message)
-
-    # NOTE: the miloco_* (Mi Home) tools used to live here as ToolKit methods. They
-    # are now contributed in-process by the bundled `miloco` plugin
-    # (agent_tools -> ssr.agent.tools_miloco:MilocoTools), like the openarm arm_*
-    # tools — so Mi Home control is a toggleable plugin, not core.
 
     def update_plan(self, steps: list[str]) -> str:
         """Record the current step-by-step plan for the task.
@@ -356,12 +311,13 @@ class ToolKit:
     ) -> str:
         """Retrieve relevant context from the context pool.
 
-        This is the core context-retrieval tool. It searches the four context
-        categories (tools, configurations, skills, memory).
+        This is the core context-retrieval tool. It searches the context
+        categories (tools, configurations, skills, memory, refs).
 
         Args:
             query: What to look for.
-            category: One of 'tools', 'configurations', 'skills', 'memory', or 'all'.
+            category: One of 'tools', 'configurations', 'skills', 'memory',
+                'refs', or 'all'.
             mode: 'embedding' (model2vec vector search) or 'classic' (grep/regex).
             top_k: Number of results to return.
         """
@@ -450,7 +406,7 @@ class ToolKit:
         time a matching event arrives, so the same source can trigger you many
         times and no event is missed on a timeout. If you genuinely need to wait
         for one event before continuing, register a handler and end your turn;
-        the event will start a new turn (and the user can `/stop` to abort).
+        the event will start a new turn.
 
         Args:
             event: Topic pattern to match — '*' = one segment, '**' = the rest
@@ -483,7 +439,7 @@ class ToolKit:
         """Register a bus handler that CALLS AN MCP TOOL on each matching event.
 
         No LLM turn runs — the active MCP tool is invoked directly. Use this to wire
-        an event straight to a tool (e.g. turn on a light when a sensor fires).
+        an event straight to a tool.
 
         Args:
             event: Topic pattern to match (e.g. 'sensor.motion', 'task.*').
@@ -611,37 +567,46 @@ class ToolKit:
         counts = self.retriever.reindex(cats)
         return "Reindexed: " + ", ".join(f"{k}={v}" for k, v in counts.items())
 
-    # --------------------------------------------------------- plugin tools
-    def _plugin_tool_callables(self) -> list:
-        """In-process agent tools contributed by enabled plugins.
+    # ------------------------------------------------------ SDK-supplied tools
+    def _extra_tool_callables(self) -> list:
+        """In-process agent tools supplied by SDK code (``settings.agent_tools``).
 
-        A plugin declares ``"agent_tools": ["pkg.module:ClassName", ...]`` in its
-        manifest; each class is constructed with this ToolKit and must expose a
-        ``callables()`` returning its tool functions. This is how e.g. the bundled
-        ``openarm`` plugin contributes the arm-control tools without the core
-        hardcoding them. Failures are skipped so one bad plugin can't break tools.
+        Each entry is a ``"module:attr"`` import spec. The attr may be a plain
+        typed function (used as-is) or a class constructed with this ToolKit
+        exposing ``callables()`` — the same contract the plugin ``agent_tools``
+        mechanism used, so existing tool classes drop in unchanged. Failures
+        are skipped so one bad tool spec can't break the whole toolkit.
         """
         import importlib
-
-        from .. import plugins
+        import inspect
 
         out: list = []
-        try:
-            specs = plugins.plugin_agent_tools(self.settings)
-        except Exception:
-            return out
-        for spec in specs:
+        for spec in getattr(self.settings, "agent_tools", None) or []:
             try:
-                mod_name, _, attr = spec.partition(":")
+                mod_name, _, attr = str(spec).partition(":")
                 obj = getattr(importlib.import_module(mod_name), attr)
-                out.extend(obj(self).callables())
+                if inspect.isclass(obj):
+                    out.extend(obj(self).callables())
+                else:
+                    out.append(obj)
             except Exception:
                 continue
         return out
 
     # ------------------------------------------------------------- collection
+    def _disabled_names(self) -> set[str]:
+        """Expand ``settings.disabled_tools`` (groups and/or tool names)."""
+        disabled = set()
+        for entry in getattr(self.settings, "disabled_tools", None) or ():
+            name = str(entry).strip()
+            if name in TOOL_GROUPS:
+                disabled.update(TOOL_GROUPS[name])
+            elif name:
+                disabled.add(name)
+        return disabled
+
     def callables(self) -> list:
-        return [
+        builtin = [
             self.read_file,
             self.write_file,
             self.list_dir,
@@ -658,8 +623,6 @@ class ToolKit:
             self.web_search,
             self.spawn_sub_agent,
             self.reindex_context,
-            self.push_notification,
-            self.send_file_to_user,
             self.bus_publish,
             self.bus_create_handler,
             self.bus_create_mcp_handler,
@@ -668,10 +631,12 @@ class ToolKit:
             self.bus_remove_handler,
             self.bus_listeners,
             self.bus_history,
-            # In-process tools contributed by enabled plugins: openarm's arm_* and
-            # miloco's miloco_* (Mi Home) both arrive here, not hardcoded.
-            *self._plugin_tool_callables(),
         ]
+        disabled = self._disabled_names()
+        if disabled:
+            builtin = [fn for fn in builtin if fn.__name__ not in disabled]
+        # In-process tools supplied by SDK code come after the built-ins.
+        return [*builtin, *self._extra_tool_callables()]
 
     def specs(self) -> list[dict]:
         """Tool metadata used to seed the 'tools' context category."""

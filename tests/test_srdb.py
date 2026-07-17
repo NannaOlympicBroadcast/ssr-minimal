@@ -3,7 +3,7 @@
 These drive the server/client round-trip against a lightweight fake agent (real
 ``MessageBus`` + ``SessionStore``, no model/network) so every srdb capability is
 covered: agent listing, session edit, sub-agent (bus handler) listing, bus emit,
-direct channel send, and in-process ``eval``.
+and in-process ``eval``.
 """
 
 from __future__ import annotations
@@ -47,7 +47,6 @@ class FakeAgent:
     def __init__(self, settings, agent_id="agent:test01"):
         self.agent_id = agent_id
         self.settings = settings
-        self.active_im_context = ("feishu", "chat_x")
         self.session_id = None
         self._history = []
         self._bus_notify_listeners: dict[str, dict] = {}
@@ -55,7 +54,6 @@ class FakeAgent:
         self.models_config = _Models()
         self.bus = MessageBus(name=agent_id, source=agent_id)
         self.sessions = SessionStore(settings)
-        self.terminal_contexts = {}
         self._observers: list = []
 
     def is_busy(self):
@@ -166,7 +164,7 @@ def test_agents_and_agent_detail(agent_and_client):
     assert detail["agent_id"] == agent.agent_id
     assert detail["model_primary"] == "default-gemini"
     assert detail["model_fallbacks"] == ["glm"]
-    assert detail["active_channel"] == ["feishu", "chat_x"]
+    assert detail["terminals"] == []
 
 
 def test_session_list_get_edit(agent_and_client):
@@ -203,29 +201,6 @@ def test_bus_state_emit_history(agent_and_client):
     client.call("srdb.bus.emit", {"topic": "demo.hello", "payload": {"x": 1}})
     hist = client.call("srdb.bus.history", {"pattern": "demo.*"})["events"]
     assert any(e["topic"] == "demo.hello" and e["payload"] == {"x": 1} for e in hist)
-
-
-def test_channel_send(agent_and_client):
-    agent, client, server = agent_and_client
-    from ssr.channels.registry import registry as chan_registry
-
-    sent = {}
-
-    class FakeChannel:
-        name = "feishu"
-
-        def send_message(self, target, text):
-            sent["target"], sent["text"] = target, text
-
-    ch = FakeChannel()
-    chan_registry.register(ch)
-    try:
-        chans = client.call("srdb.channels")["channels"]
-        assert any(c["name"] == "feishu" for c in chans)
-        client.channel_send("feishu", "chat_42", "hi there")
-        assert sent == {"target": "chat_42", "text": "hi there"}
-    finally:
-        chan_registry.channels.pop("feishu", None)
 
 
 def test_eval_expression_statements_and_stdout(agent_and_client):
@@ -314,7 +289,7 @@ def test_watch_then_disconnect_detaches_observer(agent_and_client):
 
 def test_run_parts_emits_turn_start_and_reply(tmp_path, monkeypatch):
     # A plain (no-tool) turn must still produce live events, else `srdb watch`
-    # shows nothing for a simple channel Q&A.
+    # shows nothing for a simple Q&A.
     monkeypatch.setenv("SSR_SRDB", "0")  # no server needed for this check
     settings = _settings(tmp_path)
     from ssr.agent.core import SSRAgent

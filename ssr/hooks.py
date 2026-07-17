@@ -28,6 +28,14 @@ def load_hooks(settings: Settings) -> dict[str, list[dict[str, Any]]]:
                 if isinstance(entries, dict):
                     entries = [entries]
                 merged.setdefault(event, []).extend([e for e in entries if isinstance(e, dict)])
+    # Hooks supplied by SDK code (AgentSpec.hooks), same shape as hooks.json.
+    extra = getattr(settings, "extra_hooks", None) or {}
+    if isinstance(extra, dict):
+        for event, entries in extra.items():
+            if isinstance(entries, dict):
+                entries = [entries]
+            if isinstance(entries, list):
+                merged.setdefault(event, []).extend([e for e in entries if isinstance(e, dict)])
     return merged
 
 
