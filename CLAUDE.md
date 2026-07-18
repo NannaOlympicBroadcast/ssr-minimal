@@ -61,6 +61,16 @@ into the `configurations` context category at startup (it is
   `MCPManager.from_settings` merges `~/.ssr/mcp.json` with SDK-supplied
   servers (`Settings.mcp_servers`, same config shape; `mcp.json` wins a name
   clash). Tools are exposed to the model as `mcp__<server>__<tool>`.
+- `ssr/integrations/miloco.py` — smart-home scoping and the
+  [Miloco](https://github.com/XiaoMi/xiaomi-miloco) agent-webhook integration.
+  `apply_smart_home_scope(settings)` sets the butler persona + embeds
+  Miloco's device/perception/task/rule data types (`miloco_context.md`) as
+  context. `MilocoTools` provides `miloco_im_push` / `miloco_notify_bind` /
+  `miloco_notify_unbind` / `miloco_habit_suggest`. `start_bus_bridge(agent)`
+  starts a stdlib HTTP server implementing `POST /miloco/webhook`
+  (`{action, payload} -> {code, message, data}`, one persistent `SSRAgent`
+  per Miloco `sessionKey` via `MilocoAgentHandler`) on Miloco's default
+  agent-webhook port, plus a connectivity heartbeat onto the agent's bus.
 - `ssr/models.py` + `ssr/providers/` — multi-model config (`~/.ssr/models.json`)
   with gemini / anthropic / openai providers, retry + fallback chain.
 - `ssr/hooks.py` / `ssr/rules.py` / `ssr/permissions.py` / `ssr/approval.py` —
