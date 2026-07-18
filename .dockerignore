@@ -1,0 +1,17 @@
+.git/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+.venv/
+venv/
+.env
+.ssr/
+*.npy
+.pytest_cache/
+.ruff_cache/
+tests/
+docker-build.log
+docker-build-report.json

@@ -19,3 +19,6 @@
 | Google ADK | https://google.github.io/adk-docs/ | 智能体运行时框架文档；`SSRAgent` 基于它构建。 |
 | Gemini API | https://ai.google.dev/gemini-api/docs | 默认模型 `gemini-3.1-flash-lite` 的接口与能力参考。 |
 | MCP 规范 | https://modelcontextprotocol.io/ | mcp.json / AgentSpec.mcp_servers 所加载的工具服务器协议。 |
+| Miloco 数据类型 | ./ssr/integrations/miloco_context.md | 设备目录 / 感知事件 / 任务 / 规则 / 通知 / webhook 信封的字段参考，由 `apply_smart_home_scope` 自动装载。 |
+| Xiaomi Miloco | https://github.com/XiaoMi/xiaomi-miloco | 小米米家感知家庭网关；`ssr.integrations.miloco` 对接的目标——`miloco-cli` 与 `/miloco/webhook` 协议均以此仓库为准。 |
+| Docker 构建可视化 | ./scripts/docker_build.py | 驱动 `docker build` 并实时可视化每一步进度；支持 `--pip-mirror` / `--apt-mirror` / `--registry-mirror`。 |
